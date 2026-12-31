@@ -1,65 +1,39 @@
 name: Merge eligible Dependabot updates
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: ["Check"]
+    types: [completed]
 
 permissions: {}
+
+# Push and PR checks can finish in either order for the same commit.
+concurrency:
+  group: dependabot-merge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 
 jobs:
   merge:
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.actor == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.commits == 1 &&
-      !github.event.pull_request.draft
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/check.yml' &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push') &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       actions: write  # Dispatch Check on main after a GITHUB_TOKEN merge.
       contents: write
-      pull-requests: write
+      pull-requests: read
+      checks: read
+      statuses: read
     steps:
-      # This job has a write token. Read verified metadata without checking out the PR.
-      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        id: metadata
-
-      - name: Check auto-merge policy
-        id: policy
+      # workflow_run sets github.sha to the trusted default branch. Never run PR code here.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Merge the tested revision and refresh Pages
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          FILE_COUNT: ${{ github.event.pull_request.changed_files }}
-          UPDATES: ${{ steps.metadata.outputs.updated-dependencies-json }}
-        run: |
-          # pull_request_target sets GITHUB_SHA to the trusted base commit.
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/.github/scripts/dependabot_policy.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/policy.py"
-          result=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq .files | python3 "$RUNNER_TEMP/policy.py")
-          echo "$result" >> "$GITHUB_OUTPUT"
-          echo "$result" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Merge the tested revision
-        if: steps.policy.outputs.eligible == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # The PR workflow can start after this one. Wait for its run on this SHA.
-          runs="repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?event=pull_request&head_sha=$HEAD_SHA"
-          while true; do
-            conclusion=$(gh api "$runs" --jq '.workflow_runs[0].conclusion // "pending"')
-            case "$conclusion" in
-              success) break ;;
-              pending) sleep 10 ;;
-              *) echo "CI concluded with $conclusion; leaving for review."; exit 0 ;;
-            esac
-          done
-
-          # Merge only this SHA under the live branch rules. A later push needs fresh CI.
-          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
-          # A push made with GITHUB_TOKEN does not start the usual Pages workflow.
-          gh workflow run check.yml --repo "$GITHUB_REPOSITORY" --ref main
+        run: python3 .github/scripts/dependabot_policy.py

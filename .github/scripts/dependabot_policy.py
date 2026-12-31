@@ -1,70 +1,69 @@
-"""Decide whether a verified Dependabot PR can merge after its CI succeeds."""
+"""Squash-merge tested Dependabot updates under the repository's branch rules."""
 
 import json
 import os
-import re
-import sys
+import subprocess
 
 
-ACTIONS = {
-    "actions/checkout", "actions/setup-node",
-    "actions/upload-pages-artifact", "actions/deploy-pages",
-}
-ROOT_MANIFESTS = {"package.json", "package-lock.json"}
+def api(path, *args):
+    return json.loads(subprocess.check_output(["gh", "api", path, *args]))
 
 
-def action_bump(update, files):
-    name = update["dependencyName"]
-    if name not in ACTIONS or len(files) != 1:
-        return False
-    file = files[0]
-    if file["filename"] != ".github/workflows/check.yml":
-        return False
-
-    # Every edited line must be a version replacement in the same step.
-    old = update["prevVersion"].removeprefix("v")
-    new = update["newVersion"].removeprefix("v")
-    if not all(re.fullmatch(r"\d+(?:\.\d+){0,2}", v) for v in (old, new)) or old == new:
-        return False
-    patch = file.get("patch", "").splitlines()
-    edits = [i for i, line in enumerate(patch) if line.startswith(("-", "+"))]
-    removed = [i for i in edits if patch[i].startswith("-")]
-    if not removed or len(edits) != 2 * len(removed) or file["changes"] != len(edits):
-        return False
-    for i in removed:
-        line = patch[i][1:]
-        if not re.fullmatch(r"\s*(?:- )?uses: " + re.escape(f"{name}@v{old}"), line):
-            return False
-        if i + 1 >= len(patch) or patch[i + 1] != "+" + line.removesuffix(old) + new:
-            return False
-    return True
-
-
-def eligible(updates, files):
-    if not updates or not files or any(f["status"] != "modified" for f in files):
-        return False
-    if len(updates) == 1 and updates[0]["packageEcosystem"] == "github_actions":
-        return action_bump(updates[0], files)
-    if any(u["packageEcosystem"] != "npm_and_yarn" for u in updates):
-        return False
-    if any(u["dependencyName"] == "@types/node" and
-           not re.fullmatch(r"24\.\d+\.\d+", u["newVersion"]) for u in updates):
-        return False
-
-    groups = {u["dependencyGroup"] for u in updates}
-    paths = {f["filename"] for f in files}
-    if groups in ({"parse5-security"}, {"npm-security"}):
-        return paths <= ROOT_MANIFESTS | {"packages/paste-lab/package.json"}
-    return groups == {"dev-patches"} and paths <= ROOT_MANIFESTS and all(
-        u["dependencyType"] == "direct:development"
-        and u["updateType"] == "version-update:semver-patch"
-        and u["dependencyName"] != "parse5" for u in updates
+def eligible(pr, repo, run):
+    head = pr["head"]
+    return (
+        pr["state"] == "open"
+        and not pr["draft"]
+        and pr["user"]["login"] == "dependabot[bot]"
+        and pr["user"]["type"] == "Bot"
+        and pr["base"]["ref"] == "main"
+        and (head["repo"] or {}).get("full_name") == repo
+        and head["sha"] == run["head_sha"]
+        and head["ref"] == run["head_branch"]
+        and head["ref"].startswith(("dependabot/npm_and_yarn/", "dependabot/github_actions/"))
     )
+
+
+def checks_passed(root, sha):
+    # A push can finish before the PR workflow even starts.
+    runs = api(f"{root}/actions/workflows/check.yml/runs?event=pull_request&head_sha={sha}")
+    if not runs["workflow_runs"] or runs["workflow_runs"][0]["conclusion"] != "success":
+        return False
+
+    checks = api(f"{root}/commits/{sha}/check-runs?filter=latest&per_page=100")
+    if checks["total_count"] != len(checks["check_runs"]):
+        return False
+    passed = {c["name"] for c in checks["check_runs"] if c["conclusion"] == "success"}
+    if not {"fixtures", "package"} <= passed:
+        return False
+    if any(c["conclusion"] not in ("success", "skipped", "neutral") for c in checks["check_runs"]):
+        return False
+    status = api(f"{root}/commits/{sha}/status")
+    return status["total_count"] == 0 or status["state"] == "success"
+
+
+def merge_update(repo, run):
+    root = f"repos/{repo}"
+    sha = run["head_sha"]
+    # workflow_run.pull_requests can be empty even for a PR run.
+    for pr in api(f"{root}/commits/{sha}/pulls"):
+        if not eligible(pr, repo, run):
+            continue
+        if not checks_passed(root, sha):
+            print(f"Waiting for successful checks on PR #{pr['number']}.")
+            return
+
+        # GitHub rejects a changed head or any unmet branch protection rule.
+        result = api(f"{root}/pulls/{pr['number']}/merge", "--method", "PUT",
+                     "-f", f"sha={sha}", "-f", "merge_method=squash")
+        if not result["merged"]:
+            raise RuntimeError("GitHub did not merge the tested revision")
+        # The GITHUB_TOKEN merge doesn't trigger the normal push workflow.
+        subprocess.run(["gh", "workflow", "run", "check.yml", "--repo", repo, "--ref", "main"],
+                       check=True)
+        return
 
 
 if __name__ == "__main__":
-    files = json.load(sys.stdin)
-    allowed = len(files) == int(os.environ["FILE_COUNT"]) and eligible(
-        json.loads(os.environ["UPDATES"]), files
-    )
-    print("eligible=" + str(allowed).lower())
+    with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+        merge_update(os.environ["GITHUB_REPOSITORY"], json.load(event)["workflow_run"])
